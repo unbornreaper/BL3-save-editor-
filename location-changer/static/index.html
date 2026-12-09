@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Location Changer</title>
+<link rel="stylesheet" href="/static/leaflet/leaflet.css">
+<script src="/static/leaflet/leaflet.js"></script>
+<style>
+  :root { --bg:#fff; --fg:#1b1b1f; --muted:#6b6b75; --line:#e3e3e8; --accent:#2563eb; --bad:#c62828; --good:#2e7d32; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#17171a; --fg:#f1f1f4; --muted:#a0a0aa; --line:#2c2c32; --accent:#5b8cff; } }
+  * { box-sizing:border-box; }
+  html,body { margin:0; height:100%; font:15px/1.4 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); }
+  #map { position:absolute; inset:0 0 auto 0; height:calc(100% - var(--panel-h,230px)); }
+  #panel { position:absolute; left:0; right:0; bottom:0; padding:12px 14px calc(12px + env(safe-area-inset-bottom));
+           background:var(--bg); border-top:1px solid var(--line); display:flex; flex-direction:column; gap:10px; }
+  .row { display:flex; gap:8px; align-items:center; }
+  input, select, button { font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:10px; padding:9px 11px; min-height:42px; }
+  input { flex:1; min-width:0; }
+  button { cursor:pointer; white-space:nowrap; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; flex:1; }
+  #status { font-size:13px; color:var(--muted); display:flex; gap:6px; align-items:center; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--bad); flex:none; }
+  .dot.on { background:var(--good); }
+  #favs { display:flex; gap:6px; overflow-x:auto; }
+  #favs button { min-height:34px; padding:5px 10px; font-size:13px; }
+  #msg { font-size:13px; min-height:18px; }
+  #msg.err { color:var(--bad); }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <div id="status"><span class="dot" id="dot"></span><span id="statusText">Checking…</span></div>
+  <form class="row" id="searchForm">
+    <input id="q" placeholder="Search a place or paste lat, lon" autocomplete="off">
+    <button type="submit">Find</button>
+  </form>
+  <div class="row">
+    <button class="primary" id="go">Teleport here</button>
+    <select id="speed" title="Movement">
+      <option value="1.4">Walk</option><option value="4">Bike</option><option value="13">Drive</option>
+    </select>
+    <button id="walk">Move</button>
+  </div>
+  <div class="row">
+    <button id="save">☆ Save spot</button>
+    <button id="reset">Use real location</button>
+  </div>
+  <div id="favs"></div>
+  <div id="msg"></div>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+if (params.get("key")) { localStorage.setItem("lcKey", params.get("key")); history.replaceState(null, "", "/"); }
+const KEY = localStorage.getItem("lcKey") || "";
+const $ = (id) => document.getElementById(id);
+const msg = (t, err) => { $("msg").textContent = t || ""; $("msg").className = err ? "err" : ""; };
+
+document.documentElement.style.setProperty("--panel-h", $("panel").offsetHeight + "px");
+const map = L.map("map", { zoomControl: false }).setView([40.7128, -74.006], 13);
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--panel-h", $("panel").offsetHeight + "px");
+  map.invalidateSize();
+}).observe($("panel"));
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(map);
+let pick = null, pickMarker = null, phoneMarker = null;
+
+function setPick(lat, lon, pan) {
+  pick = [lat, lon];
+  if (!pickMarker) pickMarker = L.marker(pick, { draggable: true }).addTo(map)
+    .on("dragend", (e) => { const p = e.target.getLatLng(); pick = [p.lat, p.lng]; });
+  else pickMarker.setLatLng(pick);
+  if (pan) map.setView(pick, Math.max(map.getZoom(), 15));
+}
+map.on("click", (e) => setPick(e.latlng.lat, e.latlng.lng));
+
+async function api(path, body) {
+  const r = await fetch("/api/" + path, {
+    method: body ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", "X-Key": KEY },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || ("Error " + r.status));
+  return data;
+}
+
+function showStatus(s) {
+  $("dot").classList.toggle("on", s.connected);
+  let t = s.connected ? `${s.device} connected` : "iPhone not connected" + (s.error ? ` — ${s.error}` : "");
+  if (s.location) t += s.walking ? " · moving…" : " · fake location ON";
+  $("statusText").textContent = t;
+  if (s.location) {
+    if (!phoneMarker) phoneMarker = L.circleMarker(s.location, { radius: 8, color: "#fff", weight: 3, fillColor: "#2563eb", fillOpacity: 1 }).addTo(map);
+    else phoneMarker.setLatLng(s.location);
+  } else if (phoneMarker) { map.removeLayer(phoneMarker); phoneMarker = null; }
+}
+async function refresh() {
+  try { showStatus(await api("status")); }
+  catch (e) { $("statusText").textContent = e.message; $("dot").classList.remove("on"); }
+}
+
+$("go").onclick = async () => {
+  if (!pick) return msg("Tap the map or search to choose a spot first.", true);
+  msg("Setting location…");
+  try { showStatus(await api("teleport", { lat: pick[0], lon: pick[1] })); msg("Done. Your iPhone now reports this spot."); }
+  catch (e) { msg(e.message, true); }
+};
+$("walk").onclick = async () => {
+  if (!pick) return msg("Choose a destination first.", true);
+  try {
+    const r = await api("walk", { lat: pick[0], lon: pick[1], speed: +$("speed").value });
+    showStatus(r); msg(`Moving ${r.meters} m, about ${Math.round(r.seconds / 60)} min.`);
+  } catch (e) { msg(e.message, true); }
+};
+$("reset").onclick = async () => {
+  try { showStatus(await api("reset", {})); msg("Back to your real location."); }
+  catch (e) { msg(e.message, true); }
+};
+
+$("searchForm").onsubmit = async (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  const m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (m) return setPick(+m[1], +m[2], true);
+  msg("Searching…");
+  try {
+    const r = await fetch("https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(q));
+    const [hit] = await r.json();
+    if (!hit) return msg("No place found.", true);
+    setPick(+hit.lat, +hit.lon, true); msg(hit.display_name);
+  } catch { msg("Search failed. Try coordinates instead.", true); }
+};
+
+const favs = () => JSON.parse(localStorage.getItem("lcFavs") || "[]");
+function drawFavs() {
+  $("favs").innerHTML = "";
+  favs().forEach((f, i) => {
+    const b = document.createElement("button");
+    b.textContent = f.name;
+    b.onclick = () => setPick(f.lat, f.lon, true);
+    b.oncontextmenu = (e) => { e.preventDefault(); if (confirm(`Delete "${f.name}"?`)) { const a = favs(); a.splice(i, 1); localStorage.setItem("lcFavs", JSON.stringify(a)); drawFavs(); } };
+    $("favs").appendChild(b);
+  });
+}
+$("save").onclick = () => {
+  if (!pick) return msg("Choose a spot first.", true);
+  const name = prompt("Name this spot:"); if (!name) return;
+  localStorage.setItem("lcFavs", JSON.stringify([...favs(), { name, lat: pick[0], lon: pick[1] }])); drawFavs();
+};
+
+if (!KEY) msg("Open the link with ?key=… that the PC window shows.", true);
+drawFavs(); refresh(); setInterval(refresh, 4000);
+</script>
+</body>
+</html>
